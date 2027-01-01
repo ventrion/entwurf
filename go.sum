@@ -1,0 +1,4 @@
+github.com/ventrion/dachs v0.1.2 h1:0kAPYDzbqbuBIKFR7IkWf+gtoccmpxtIITFGGkZpgO4=
+github.com/ventrion/dachs v0.1.2/go.mod h1:WNY4pSe0kjdA4/+N5Fqb8mBoSRkSYfQMN961GkPrjjY=
+github.com/ventrion/nativane/bindings/go v0.2.0 h1:GUvxz7YH5j3bsa0CCibvXHGMKLB3zyDDXkcZBApk5A8=
+github.com/ventrion/nativane/bindings/go v0.2.0/go.mod h1:vytQG8tWR/pnjTIX0GmVWFd3l3W3fmeZ0ClEeTIxEPw=

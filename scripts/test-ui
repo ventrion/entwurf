@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+nv="${NATIVANE_CLI:-nativane}"
+command -v "$nv" >/dev/null || {
+    echo 'Build nativane-cli with the inspection feature available to run the desktop interaction test.'
+    exit 1
+}
+command -v jq >/dev/null
+test_dir="$(mktemp -d "$root/.build/ui.XXXXXX")"
+workspace="$test_dir/workspace.json"
+app=""
+wm=""
+screen=""
+cleanup() {
+    for pid in "$app" "$wm" "$screen"; do
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+}
+trap cleanup EXIT
+
+# Keep the backing display alive in the same process tree as the application.
+cookie="$(mcookie)"
+export XAUTHORITY="$test_dir/Xauthority"
+mkdir -p "$test_dir/runtime"
+chmod 700 "$test_dir/runtime"
+export XDG_RUNTIME_DIR="$test_dir/runtime"
+touch "$XAUTHORITY"
+chmod 600 "$XAUTHORITY"
+xauth add :0 . "$cookie"
+exec 3>"$test_dir/display"
+Xvfb -screen 0 1600x1000x24 -auth "$XAUTHORITY" -nolisten tcp -extension MIT-SHM \
+    -displayfd 3 >"$test_dir/x11.log" 2>&1 &
+screen=$!
+exec 3>&-
+for _ in {1..70}; do
+    [[ -s "$test_dir/display" ]] && break
+    sleep .1
+done
+display="$(cat "$test_dir/display")"
+[[ "$display" =~ ^[0-9]+$ ]]
+export DISPLAY=":$display" GDK_BACKEND=x11 GTK_A11Y=none
+xauth add "$DISPLAY" . "$cookie"
+if command -v openbox >/dev/null; then
+    openbox --sm-disable >"$test_dir/wm.log" 2>&1 &
+    wm=$!
+fi
+
+start_app() {
+    NATIVANE_INSPECT=1 "$root/.build/entwurf" -data-dir "$test_dir" >>"$test_dir/app.log" 2>&1 &
+    app=$!
+    for _ in {1..80}; do
+        if ctrl tree >"$test_dir/tree.txt" 2>/dev/null; then return; fi
+        if ! kill -0 "$app" 2>/dev/null; then break; fi
+        sleep .15
+    done
+    cat "$test_dir/app.log" >&2
+    echo "Entwurf did not open on $DISPLAY" >&2
+    exit 1
+}
+ctrl() { "$nv" --pid "$app" "$@"; }
+wait_json() {
+    for _ in {1..150}; do
+        if jq -e "$1" "$workspace" >/dev/null; then return; fi
+        if ! kill -0 "$app" 2>/dev/null; then break; fi
+        sleep .5
+    done
+    echo "Condition failed: $1" >&2
+    if [[ -f "$workspace" ]]; then
+        jq '[.projects[] | {name, chat:[.chat[]?|select(.role != "You")], views:[.views[]|{name, revisions:[.revisions[]?|{status, diagnostic}]}]}]' "$workspace" >&2
+    fi
+    cat "$test_dir/app.log" >&2
+    exit 1
+}
+click() {
+    local output
+    if ! output="$(ctrl click "$@" 2>&1)" && [[ "$output" != *" is gone" ]]; then
+        echo "$output" >&2
+        return 1
+    fi
+}
+value() { ctrl set-value "$1" "$2" >/dev/null; }
+close() { ctrl close "$1" >/dev/null; }
+view_id() { jq -r --arg name "$1" '.projects[0].views[] | select(.name==$name) | .id' "$workspace"; }
+
+start_app
+click load-example
+click send
+wait_json '[.projects[0].views[].revisions[]? | select(.status=="Ready")]|length==3'
+wait_json '.projects[0].chat[-1].role=="Agent"'
+queue="$(view_id 'Decision queue')"
+click compare
+ctrl tree >"$test_dir/compare.tree"
+grep -q 'Select.*' "$test_dir/compare.tree"
+ctrl screenshot -o "$root/.build/entwurf-compare.png" --force >/dev/null
+click "compare-select-$queue"
+value prompt 'Keep this order, but use the detail pane from the third version. Keep the selected project when I resize the window.'
+click send
+wait_json '[.projects[0].views[].revisions[]?|select(.status=="Ready")]|length==4'
+wait_json '.projects[0].chat[-1].role=="Agent"'
+wait_json '.projects[0].views[]|select(.name=="Decision queue")|(.revisions[1].parent==.revisions[0].id and (.revisions[1].references|length)==1)'
+ctrl screenshot -o "$root/.build/entwurf.png" --force >/dev/null
+
+click open-live
+for _ in {1..70}; do
+    if xdotool search --onlyvisible --class 'Xephyr' >"$test_dir/live-window" 2>/dev/null; then break; fi
+    sleep .2
+done
+[[ -s "$test_dir/live-window" ]]
+live_window="$(head -n 1 "$test_dir/live-window")"
+auths=("$test_dir"/live-*/Xauthority)
+inner_authority="${auths[0]}"
+inner() { DISPLAY=":$inner_display" XAUTHORITY="$inner_authority" "$@"; }
+for _ in {1..70}; do
+    length="$(od -An -j5 -N1 -t u1 "$inner_authority" | tr -d ' ')"
+    inner_display="$(dd if="$inner_authority" bs=1 skip=6 count="$length" status=none)"
+    if [[ "$inner_display" =~ ^[0-9]+$ ]] &&
+        inner xdotool search --onlyvisible --name '^Decision queue$' >"$test_dir/design-window" 2>/dev/null; then
+        break
+    fi
+    sleep .2
+done
+[[ -s "$test_dir/design-window" ]]
+design_window="$(head -n 1 "$test_dir/design-window")"
+frame="$test_dir/inner.png"
+for _ in {1..70}; do
+    if inner import -silent -window "$design_window" "$frame" 2>/dev/null &&
+        [[ "$(wc -c <"$frame")" -gt 5000 ]]; then
+        break
+    fi
+    sleep .2
+done
+[[ "$(wc -c <"$frame")" -gt 5000 ]]
+inner xdotool windowactivate --sync "$design_window"
+inner xdotool mousemove --window "$design_window" 100 110 click 1 type --clearmodifiers 'Cedar'
+if command -v tesseract >/dev/null; then
+    for _ in {1..20}; do
+        inner import -silent -window "$design_window" "$frame"
+        tesseract "$frame" stdout --psm 6 2>/dev/null | grep -q '1 of 67 projects' && break
+        sleep .2
+    done
+    tesseract "$frame" stdout --psm 6 2>/dev/null | grep -q '1 of 67 projects'
+fi
+inner xdotool mousemove --window "$design_window" 145 171 click 1
+inner xdotool windowsize "$design_window" 790 510
+selection_ok=""
+for _ in {1..35}; do
+    inner import -silent -window "$design_window" "$frame"
+    dimensions="$(identify -format '%wx%h' "$frame")"
+    if [[ "$dimensions" == 790x510 && "$(wc -c <"$frame")" -gt 5000 ]]; then
+        if ! command -v tesseract >/dev/null; then
+            selection_ok=1
+            break
+        fi
+        convert "$frame" -crop 275x200+500+155 +repage -resize 180% "$test_dir/selected.png"
+        if tesseract "$test_dir/selected.png" stdout --psm 6 2>/dev/null | grep -qi 'Cedar'; then
+            selection_ok=1
+            break
+        fi
+    fi
+    sleep .15
+done
+[[ "$selection_ok" == 1 ]] || { echo "Selection was unavailable after resizing" >&2; exit 1; }
+cp "$frame" "$root/.build/entwurf-live.png"
+xdotool windowclose "$live_window"
+for _ in {1..50}; do
+    if ! compgen -G "$test_dir/live-*" >/dev/null; then break; fi
+    sleep .15
+done
+
+click go-source
+value source-editor $'package main\nfunc main() { missingSymbol() }'
+click build-source
+wait_json '.projects[0].views[]|select(.name=="Decision queue")|(.revisions[2].status=="Failed" and (.revisions[2].diagnostic|contains("missingSymbol")) and .selected==.revisions[1].id)'
+
+click go-source
+source_text="$(jq -r '.projects[0].views[] | select(.name=="Decision queue") | .revisions[1].source' "$workspace")"
+source_text="${source_text/Engineering decisions/Engineering decisions today}"
+value source-editor "$source_text"
+click build-source
+wait_json '.projects[0].views[]|select(.name=="Decision queue")|(.revisions[3].status=="Ready" and .selected==.revisions[3].id and (.revisions[3].source|contains("Engineering decisions today")))'
+mkdir -p "$test_dir/exports"
+click export
+value export-folder "$test_dir/exports"
+click export-complete confirm
+exported=("$test_dir"/exports/*/main.go)
+[[ -f "${exported[0]}" ]]
+grep -q 'Engineering decisions today' "${exported[0]}"
+(
+    cd "$(dirname -- "${exported[0]}")"
+    GOWORK=off go mod tidy
+    GOWORK=off go build -o "$test_dir/exported-design" .
+)
+
+click manage-projects
+value new-project-name 'File tools'
+click create-project
+wait_json '.projects[1].name=="File tools" and (.projects[1].chat|length)==0'
+value prompt 'Create a two-pane file browser with a folder list and searchable files.'
+click send
+wait_json '.projects[1].views[1].revisions[0].status=="Ready"'
+wait_json '.projects[1].chat[-1].role=="Agent"'
+
+click agent-settings
+value profile-name 'Local model'
+value provider 'OpenAI-compatible'
+value model-id 'test-model'
+value endpoint 'http://127.0.0.1:11434/v1'
+value context-limit '16384'
+click save-profile
+wait_json '.profiles[0].provider=="compatible" and .profiles[0].model=="test-model" and .profiles[0].contextLimit==16384 and .projects[1].profileId==.profiles[0].id'
+value project-picker 'Untitled project'
+wait_json '.activeProject==.projects[0].id and .projects[0].profileId=="demo"'
+close entwurf
+wait "$app"
+app=""
+start_app
+ctrl tree >"$test_dir/restored.tree"
+grep -q 'Decision queue' "$test_dir/restored.tree"
+grep -q 'live-snapshot' "$test_dir/restored.tree"
+click history
+value search-history '67 projects'
+ctrl tree >"$test_dir/history.tree"
+grep -q '67 projects' "$test_dir/history.tree"
+close history-dialog
+
+echo "Passed native project, design, build recovery, model-profile and history checks."
+echo "Snapshots are in $root/.build"

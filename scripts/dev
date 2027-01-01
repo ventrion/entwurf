@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$root"
+if [[ -f "$root/../dev/env" ]]; then
+    source "$root/../dev/env"
+fi
+
+nativane="${NATIVANE_DIR:-$root/../nativane}"
+default_lib="$nativane/target/debug/libnativane_ffi.so"
+artifact="$root/.build"
+export ENTWURF_NATIVE_LIB="${ENTWURF_NATIVE_LIB:-$default_lib}"
+if [[ -n "${D:-}" && -d "$D/sys/usr/share" ]]; then
+    export ENTWURF_SYSTEM_LIBS="${ENTWURF_SYSTEM_LIBS:-$D/sys/usr/lib/x86_64-linux-gnu}"
+    export ENTWURF_SYSTEM_DATA="${ENTWURF_SYSTEM_DATA:-$D/sys/usr/share}"
+fi
+
+setup_sdk() {
+    export ENTWURF_GOROOT="${ENTWURF_GOROOT:-$(go env GOROOT)}"
+    export ENTWURF_BINDINGS="${ENTWURF_BINDINGS:-$(go list -m -f '{{.Dir}}' github.com/ventrion/nativane/bindings/go)}"
+    if [[ -z "$ENTWURF_BINDINGS" ]]; then
+        go mod download github.com/ventrion/nativane/bindings/go
+        export ENTWURF_BINDINGS="$(go list -m -f '{{.Dir}}' github.com/ventrion/nativane/bindings/go)"
+    fi
+    if [[ "$ENTWURF_NATIVE_LIB" == "$default_lib" && ! -f "$default_lib" ]]; then
+        cargo build --locked --manifest-path "$nativane/Cargo.toml" -p nativane-ffi
+    fi
+    test -f "$ENTWURF_BINDINGS/go.mod"
+    test -f "$ENTWURF_NATIVE_LIB"
+    if [[ -x "$nativane/target/debug/nativane" ]]; then
+        export ENTWURF_INSPECTOR="${ENTWURF_INSPECTOR:-$nativane/target/debug/nativane}"
+    fi
+    native_dir="$(dirname -- "$ENTWURF_NATIVE_LIB")"
+    export CGO_ENABLED=1
+    export CGO_LDFLAGS="'-L$native_dir' '-Wl,-rpath,$native_dir'"
+    export LD_LIBRARY_PATH="$native_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+doctor() {
+    go version
+    for tool in cc bwrap prlimit Xvfb Xephyr xdotool import; do
+        command -v "$tool"
+    done
+    bwrap --unshare-all --unshare-user --unshare-net --disable-userns \
+        --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 \
+        -- /usr/bin/true
+}
+
+build() {
+    setup_sdk
+    mkdir -p "$artifact"
+    go build -o "$artifact/entwurf" ./cmd/entwurf
+}
+
+case "${1:-build}" in
+    doctor) doctor ;;
+    bootstrap) doctor; build ;;
+    build) build ;;
+    run)
+        build
+        shift
+        if xdpyinfo >/dev/null 2>&1 || [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+            exec "$artifact/entwurf" "$@"
+        fi
+        exec xvfb-run -a -s '-screen 0 1600x1000x24 -extension MIT-SHM' "$artifact/entwurf" "$@"
+        ;;
+    test) go test ./internal/... ;;
+    lint) setup_sdk; go vet ./... ;;
+    test-ui)
+        build
+        export ENTWURF_TEST_UI=1
+        go test -count=1 -v ./internal/runner
+        if [[ -x "$nativane/target/debug/nativane" ]]; then
+            export NATIVANE_CLI="$nativane/target/debug/nativane"
+        fi
+        exec "$root/scripts/test-ui"
+        ;;
+    screenshot)
+        mkdir -p "$artifact"
+        window=$(xdotool search --onlyvisible --name '^Entwurf$' | head -n 1)
+        import -window "$window" "$artifact/entwurf.png"
+        echo "$artifact/entwurf.png"
+        ;;
+    clean) rm -rf -- "$artifact" ;;
+    *) echo "Unknown development command $1" >&2; exit 1 ;;
+esac
