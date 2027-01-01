@@ -16,11 +16,12 @@ const archived = "entwurf.archive"
 
 func recentHistory(chat []studio.Message, budget int) llm.History {
 	var history llm.History
+	perMessage := min(1600, max(250, budget/3))
 	for _, msg := range slices.Backward(chat) {
 		if msg.Role != "You" && msg.Role != "Agent" {
 			continue
 		}
-		text := studio.Clip(msg.Text, min(1600, budget-128))
+		text := studio.Clip(msg.Text, min(perMessage, budget-128))
 		if text == "" {
 			break
 		}
@@ -82,7 +83,7 @@ func contextHooks(limit int) agent.Hooks {
 			return next(ctx, &p)
 		},
 		TooLong: func(_ context.Context, h llm.History) (llm.History, error) {
-			slack += 1600
+			slack += min(1600, max(240, limit/16))
 			if trimmed := shorten(h); trimmed != nil {
 				return trimmed, nil
 			}

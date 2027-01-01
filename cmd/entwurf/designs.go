@@ -84,6 +84,18 @@ func (a *desktop) renderDesign() {
 		ui.Separator(),
 		a.text(r.Summary).ID("revision-summary"),
 	)
+	var lineage []string
+	if parent := revisionName(p, r.Parent); parent != "" {
+		lineage = append(lineage, "Based on "+parent)
+	}
+	for _, id := range r.References {
+		if reference := revisionName(p, id); reference != "" {
+			lineage = append(lineage, "Uses "+reference)
+		}
+	}
+	if len(lineage) != 0 {
+		a.canvas.Child(a.text(strings.Join(lineage, " · ")).ID("revision-lineage"))
+	}
 	if r.Status != studio.Ready {
 		a.canvas.Child(a.heading(r.Status))
 		if r.Diagnostic != "" {
@@ -131,6 +143,20 @@ func (a *desktop) renderDesign() {
 			break
 		}
 	}
+}
+
+func revisionName(p *studio.Project, id string) string {
+	if id == "" {
+		return ""
+	}
+	for _, view := range p.Views {
+		for i, r := range view.Revisions {
+			if r.ID == id {
+				return fmt.Sprintf("%s r%d", view.Name, i+1)
+			}
+		}
+	}
+	return ""
 }
 
 func (a *desktop) selectRevision(id string) {

@@ -128,13 +128,23 @@ func (a *desktop) sendPrompt() {
 		}
 		return result, err
 	}
+	knownNotes := pinned.Decisions
 	s.Decide = func(ctx context.Context, notes string) error {
-		return onUI(ctx, a.ui, func() error {
+		newNotes := strings.TrimSpace(notes)
+		err := onUI(ctx, a.ui, func() error {
 			return a.store.Update(func(w *studio.Workspace) error {
-				w.Project(project).Decisions = strings.TrimSpace(notes)
+				project := w.Project(project)
+				if project.Decisions != knownNotes {
+					return errors.New("project notes changed while this request was running; the original update was preserved")
+				}
+				project.Decisions = newNotes
 				return nil
 			})
 		})
+		if err == nil {
+			knownNotes = newNotes
+		}
+		return err
 	}
 	a.workers.Add(1)
 	go func() {

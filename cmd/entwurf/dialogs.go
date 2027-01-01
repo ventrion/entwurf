@@ -144,10 +144,17 @@ func (a *desktop) briefDialog() {
 					status.Text("Use up to 4,000 bytes for the brief and 2,800 for notes.")
 					return
 				}
+				current, _ := a.active()
+				if notes != p.Decisions && current.Decisions != p.Decisions {
+					status.Text("The agent updated these notes. Reopen this dialog to see them before saving.")
+					return
+				}
 				if a.change(func(w *studio.Workspace) error {
-					p := w.Project(p.ID)
-					p.Brief = strings.TrimSpace(brief)
-					p.Decisions = strings.TrimSpace(notes)
+					project := w.Project(p.ID)
+					project.Brief = strings.TrimSpace(brief)
+					if notes != p.Decisions {
+						project.Decisions = strings.TrimSpace(notes)
+					}
 					return nil
 				}) {
 					dialog.Close()

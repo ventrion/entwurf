@@ -2,7 +2,10 @@ package runner_test
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,11 +35,46 @@ func TestIsolatedPreview(t *testing.T) {
 			t.Fatalf("snapshot: %d bytes, %v", len(png), err)
 		}
 	}
+	if r.Inspector != "" {
+		if tree, err := r.Components("Decision-queue"); err != nil || !strings.Contains(tree, "Engineering decisions") {
+			t.Fatalf("native component tree unavailable: %v", err)
+		}
+	}
+	assertIsolation(t, ctx, r, size)
+
 	invalid := "package main\nfunc main(){ missingSymbol() }"
 	if err := r.Build(ctx, "failure", invalid, size, func(string) {}); err == nil || !strings.Contains(err.Error(), "missingSymbol") {
 		t.Fatalf("want compiler diagnostic, got %v", err)
 	}
 	if _, err := r.Snapshot("Decision-queue"); err != nil {
 		t.Fatalf("working revision lost: %v", err)
+	}
+}
+
+func assertIsolation(t *testing.T, ctx context.Context, r runner.Runner, size runner.Size) {
+	t.Helper()
+	t.Setenv("ENTWURF_TEST_SECRET", "fixture")
+	marker := filepath.Join(r.Dir, "private.txt")
+	if err := os.WriteFile(marker, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	base := demo.Designs("A starter window", "Isolation", size)[0].Source
+	base = strings.Replace(base, `"log"`, `"log"; "os"; "net"; "time"`, 1)
+	check := fmt.Sprintf(`
+		if os.Getenv("ENTWURF_TEST_SECRET") != "" { panic("host credential inherited") }
+		if _, err := os.ReadFile(%q); err == nil { panic("host workspace exposed") }
+		if conn, err := net.DialTimeout("tcp", %q, 300*time.Millisecond); err == nil {
+			conn.Close()
+			panic("host network exposed")
+		}
+	`, marker, listener.Addr().String())
+	source := strings.Replace(base, "func main() {", "func main() {"+check, 1)
+	if err := r.Build(ctx, "isolation", source, size, func(string) {}); err != nil {
+		t.Fatal(err)
 	}
 }

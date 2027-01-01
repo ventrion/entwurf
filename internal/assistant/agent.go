@@ -298,7 +298,16 @@ func offline(s Session, prompt string) llm.Model {
 		}
 		if len(fixtures) == 1 {
 			in.Parent = s.View.Selected
-			if strings.Contains(strings.ToLower(prompt), "detail pane") || strings.Contains(strings.ToLower(prompt), "combine") {
+			if strings.Contains(d.Source, `const layout = "queue_detail"`) {
+				if base := s.View.Revision(in.Parent); base != nil {
+					for _, layout := range []string{"queue", "queue_detail"} {
+						old := fmt.Sprintf("const layout = %q", layout)
+						if strings.Contains(base.Source, old) {
+							in.Source = strings.Replace(base.Source, old, `const layout = "queue_detail"`, 1)
+							break
+						}
+					}
+				}
 				if ref := slices.IndexFunc(s.Project.Views, func(v studio.View) bool { return v.Name == "Project explorer" }); ref >= 0 {
 					if id := s.Project.Views[ref].Selected; id != "" && id != in.Parent {
 						in.References = []string{id}

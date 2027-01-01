@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ventrion/entwurf/internal/demo"
+	"github.com/ventrion/entwurf/internal/runner"
 	"github.com/ventrion/entwurf/internal/studio"
 )
 
@@ -49,19 +51,25 @@ func TestCompatibleProviderSearchesEvictedProjectHistory(t *testing.T) {
 		if len(body) > 8000 || len(payload.Messages) > 13 {
 			t.Errorf("unexpected large request: %d bytes, %d messages", len(body), len(payload.Messages))
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		switch call {
-		case 1:
+		if call == 1 {
 			if strings.Contains(string(body), "14 September") {
 				t.Error("old chat was included in the initial prompt")
 			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":{"code":"context_length_exceeded","message":"The model context window was exceeded."}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch call {
+		case 2:
 			chunk(w, map[string]any{
 				"role": "assistant", "tool_calls": []map[string]any{{
 					"index": 0, "id": "call_history", "type": "function",
 					"function": map[string]string{"name": "search_history", "arguments": `{"query":"archival migration"}`},
 				}},
 			}, "tool_calls")
-		case 2:
+		case 3:
 			if !strings.Contains(string(body), "14 September") || !strings.Contains(string(body), "call_history") {
 				t.Error("archive result or matching call is missing")
 			}
@@ -79,7 +87,7 @@ func TestCompatibleProviderSearchesEvictedProjectHistory(t *testing.T) {
 		KeyEnv: "ENTWURF_TEST_KEY", ContextLimit: 8192,
 	}}
 	reply, err := Run(ctx, s, "Look up the archival migration deadline.", func(string) {})
-	if err != nil || !strings.Contains(reply, "14 September") || calls.Load() != 2 {
+	if err != nil || !strings.Contains(reply, "14 September") || calls.Load() != 3 {
 		t.Fatalf("reply %q, error %v, API calls %d", reply, err, calls.Load())
 	}
 }
@@ -104,5 +112,29 @@ func TestOfflinePublishesAllAlternatives(t *testing.T) {
 	reply, err := Run(t.Context(), s, "Give me three different ways to make an engineering dashboard", func(string) {})
 	if err != nil || !strings.Contains(reply, "Offline demo") || strings.Join(names, ",") != "Project table,Decision queue,Project explorer" {
 		t.Fatalf("reply %q, published %v, error %v", reply, names, err)
+	}
+}
+
+func TestOfflineQueueRefinementCarriesManualSourceEdit(t *testing.T) {
+	p := studio.NewProject("Engineering")
+	fixtures := demo.Designs("three dashboard alternatives", "Main window", runner.Size{})
+	queue := studio.View{ID: "queue", Name: "Decision queue", Selected: "manual"}
+	queue.Revisions = []studio.Revision{{
+		ID: "manual", Status: studio.Ready,
+		Source: strings.Replace(fixtures[1].Source, "Padding(22)", "Padding(31)", 1),
+		Width:  fixtures[1].Size.Width, Height: fixtures[1].Size.Height,
+	}}
+	p.Views = append(p.Views, queue, studio.View{ID: "explorer", Name: "Project explorer", Selected: "ref"})
+	var next Publish
+	session := Session{Project: p, View: queue, Profile: studio.Workspace{}.Profile(studio.DemoProfile),
+		Publish: func(_ context.Context, design Publish) (BuildResult, error) {
+			next = design
+			return BuildResult{Revision: "next", View: queue.Name, Status: studio.Ready}, nil
+		},
+	}
+	_, err := Run(t.Context(), session, "Keep this order and use the detail pane from the third version.", func(string) {})
+	if err != nil || next.Parent != "manual" || strings.Join(next.References, ",") != "ref" ||
+		!strings.Contains(next.Source, `const layout = "queue_detail"`) || !strings.Contains(next.Source, "Padding(31)") {
+		t.Fatalf("refinement lost source edits or revision links: %v", err)
 	}
 }
