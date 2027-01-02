@@ -8,7 +8,11 @@ if [[ -f "$root/../dev/env" ]]; then
 fi
 
 nativane="${NATIVANE_DIR:-$root/../nativane}"
+platform="$(uname -s)"
 default_lib="$nativane/target/debug/libnativane_ffi.so"
+if [[ "$platform" == Darwin ]]; then
+    default_lib="$nativane/target/debug/libnativane_ffi.dylib"
+fi
 artifact="$root/.build"
 export ENTWURF_NATIVE_LIB="${ENTWURF_NATIVE_LIB:-$default_lib}"
 if [[ -n "${D:-}" && -d "$D/sys/usr/share" ]]; then
@@ -35,11 +39,18 @@ setup_sdk() {
     export CGO_ENABLED=1
     export CGO_LDFLAGS="'-L$native_dir' '-Wl,-rpath,$native_dir'"
     export LD_LIBRARY_PATH="$native_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    if [[ "$platform" == Darwin ]]; then
+        export DYLD_LIBRARY_PATH="$native_dir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    fi
 }
 
 doctor() {
     go version
-    for tool in cc bwrap prlimit Xvfb Xephyr xdotool import; do
+    command -v cc
+    if [[ "$platform" != Linux ]]; then
+        return
+    fi
+    for tool in bwrap prlimit Xvfb Xephyr xdotool import; do
         command -v "$tool"
     done
     bwrap --unshare-all --unshare-user --unshare-net --disable-userns \
@@ -57,10 +68,11 @@ case "${1:-build}" in
     doctor) doctor ;;
     bootstrap) doctor; build ;;
     build) build ;;
+    status) build; exec "$artifact/entwurf" -runtime-status ;;
     run)
         build
         shift
-        if xdpyinfo >/dev/null 2>&1 || [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        if [[ "$platform" == Darwin ]] || xdpyinfo >/dev/null 2>&1 || [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
             exec "$artifact/entwurf" "$@"
         fi
         exec xvfb-run -a -s '-screen 0 1600x1000x24 -extension MIT-SHM' "$artifact/entwurf" "$@"

@@ -78,7 +78,7 @@ func main() {
 				ui.Label().Style(nv.TextStyleTitle).Text(%TITLE%),
 				ui.Label().Wrap(true).Text(%BRIEF%),
 				ui.Separator(),
-				ui.Row().Gap(8).Children(input, ui.Button().Text("Apply").OnClick(func() {
+				ui.Row().Gap(8).Children(input, ui.Button().ID("apply").Text("Apply").OnClick(func() {
 					if name != "" {
 						state.Text("Selected: " + name)
 					}

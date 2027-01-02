@@ -276,23 +276,25 @@ func (a *desktop) sourceDialog(revision studio.Revision) {
 	status := a.text("")
 	editor := ui.TextArea().ID("source-editor").AccessibleLabel("main.go source code").Height(0).Grow(1).
 		Wrap(false).Value(source).OnChange(func(value string) { source = value })
+	build := func(only bool) {
+		if strings.TrimSpace(source) == "" {
+			status.Text("Enter the Go source to build.")
+			return
+		}
+		dialog.Close()
+		a.buildManual(*p, *v, revision, source, only)
+	}
 	a.form(dialog, editor, status,
 		ui.Row().Gap(8).Justify(nv.JustifyEnd).Children(
 			ui.Button().Text("Copy source").OnClick(func() { ui.CopyText(source) }),
 			ui.Button().Text("Close").OnClick(dialog.Close),
-			ui.Button().ID("build-source").Text("Build new revision").Enabled(a.work[p.ID] == nil).OnClick(func() {
-				if strings.TrimSpace(source) == "" {
-					status.Text("Enter the Go source to build.")
-					return
-				}
-				dialog.Close()
-				a.buildManual(*p, *v, revision, source)
-			}),
+			ui.Button().ID("build-only").Text("Build only").Enabled(a.work[p.ID] == nil).OnClick(func() { build(true) }),
+			ui.Button().ID("build-source").Text("Build & preview").Enabled(a.work[p.ID] == nil).OnClick(func() { build(false) }),
 		),
 	)
 }
 
-func (a *desktop) buildManual(p studio.Project, v studio.View, base studio.Revision, source string) {
+func (a *desktop) buildManual(p studio.Project, v studio.View, base studio.Revision, source string, only bool) {
 	if a.work[p.ID] != nil {
 		return
 	}
@@ -306,7 +308,7 @@ func (a *desktop) buildManual(p studio.Project, v studio.View, base studio.Revis
 		defer cancel()
 		_, err := a.publish(ctx, p.ID, v.ID, base.ID, job, assistant.Publish{
 			Parent: base.ID, Summary: "Manual Go source edit.", Source: source,
-			Width: base.Width, Height: base.Height,
+			Width: base.Width, Height: base.Height, BuildOnly: only,
 		})
 		a.ui.Post(func() { a.finishJob(p.ID, v.Name, job, "", err) })
 	}()

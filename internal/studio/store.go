@@ -66,15 +66,26 @@ type Revision struct {
 	Width      int       `json:"width"`
 	Height     int       `json:"height"`
 	Status     string    `json:"status"`
+	Build      string    `json:"build,omitempty"`
+	Preview    string    `json:"preview,omitempty"`
+	Stage      string    `json:"stage,omitempty"`
 	Diagnostic string    `json:"diagnostic,omitempty"`
 	At         time.Time `json:"at"`
 }
 
 const (
-	Building = "Building"
-	Ready    = "Ready"
-	Failed   = "Failed"
+	Building           = "Building"
+	Ready              = "Ready"
+	Failed             = "Failed"
+	Compiled           = "Compiled"
+	BuildUnavailable   = "Build unavailable"
+	PreviewUnavailable = "Preview unavailable"
+	PreviewFailed      = "Preview failed"
 )
+
+func (r Revision) HasBuild() bool {
+	return r.Build == "passed" || r.Status == Ready
+}
 
 func NewID() string { return strings.ToLower(rand.Text()) }
 
@@ -175,7 +186,7 @@ func Open(dir string) (*Store, error) {
 		return nil, errors.New("workspace has no active project or view")
 	}
 	clean := s.state.clone()
-	interrupted := false
+	recovered := false
 	for i := range clean.Projects {
 		for j := range clean.Projects[i].Views {
 			for k := range clean.Projects[i].Views[j].Revisions {
@@ -183,12 +194,17 @@ func Open(dir string) (*Store, error) {
 				if r.Status == Building {
 					r.Status = Failed
 					r.Diagnostic = "Entwurf closed before the build finished."
-					interrupted = true
+					recovered = true
+				}
+				if r.Status == Failed && r.Diagnostic == "isolated live previews are available on Linux" {
+					r.Status, r.Build, r.Preview, r.Stage = PreviewUnavailable, "unknown", "unavailable", "preview setup"
+					r.Diagnostic = "An earlier Entwurf version stopped before compilation. Build status is unknown. Use Edit Go to check the source again."
+					recovered = true
 				}
 			}
 		}
 	}
-	if interrupted {
+	if recovered {
 		if err := s.save(clean); err != nil {
 			return nil, err
 		}
