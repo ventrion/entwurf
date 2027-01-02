@@ -48,7 +48,7 @@ func TestCompatibleProviderSearchesEvictedProjectHistory(t *testing.T) {
 		if err := json.Unmarshal(body, &payload); err != nil || payload.Model != "test-model" {
 			t.Errorf("unexpected provider request: %v", err)
 		}
-		if len(body) > 8000 || len(payload.Messages) > 13 {
+		if len(body) > 9500 || len(payload.Messages) > 13 {
 			t.Errorf("unexpected large request: %d bytes, %d messages", len(body), len(payload.Messages))
 		}
 		if call == 1 {
@@ -73,6 +73,16 @@ func TestCompatibleProviderSearchesEvictedProjectHistory(t *testing.T) {
 			if !strings.Contains(string(body), "14 September") || !strings.Contains(string(body), "call_history") {
 				t.Error("archive result or matching call is missing")
 			}
+			chunk(w, map[string]any{
+				"role": "assistant", "tool_calls": []map[string]any{{
+					"index": 0, "id": "call_compile", "type": "function",
+					"function": map[string]string{"name": "check_source", "arguments": `{"source":"malformed"}`},
+				}},
+			}, "tool_calls")
+		case 4:
+			if !strings.Contains(string(body), "expected 'package'") || !strings.Contains(string(body), "call_compile") {
+				t.Error("compiler tool feedback is missing")
+			}
 			chunk(w, map[string]any{"role": "assistant", "content": "The migration deadline is 14 September."}, "stop")
 		default:
 			t.Error("unexpected provider request")
@@ -82,12 +92,12 @@ func TestCompatibleProviderSearchesEvictedProjectHistory(t *testing.T) {
 	defer endpoint.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	s := Session{Project: p, View: p.Views[0], Profile: studio.Profile{
+	s := Session{Project: p, View: p.Views[0], Runtime: &runner.Runner{Dir: t.TempDir()}, Profile: studio.Profile{
 		Name: "Test", Provider: "compatible", Model: "test-model", Endpoint: endpoint.URL + "/v1",
 		KeyEnv: "ENTWURF_TEST_KEY", ContextLimit: 8192,
 	}}
 	reply, err := Run(ctx, s, "Look up the archival migration deadline.", func(string) {})
-	if err != nil || !strings.Contains(reply, "14 September") || calls.Load() != 3 {
+	if err != nil || !strings.Contains(reply, "14 September") || calls.Load() != 4 {
 		t.Fatalf("reply %q, error %v, API calls %d", reply, err, calls.Load())
 	}
 }

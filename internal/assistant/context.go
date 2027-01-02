@@ -96,7 +96,8 @@ func estimate(p *llm.Prompt) int {
 	size := len(p.SystemText()) + 96*len(p.Messages)
 	for _, tool := range p.Tools {
 		schema, _ := json.Marshal(tool.Parameters)
-		size += len(tool.Name) + len(tool.Description) + len(schema) + 90
+		// These are application-owned JSON schemas with short, repeated keys.
+		size += len(tool.Name) + len(tool.Description) + (len(schema)+1)/2 + 90
 	}
 	for _, message := range p.Messages {
 		switch m := message.(type) {
@@ -228,11 +229,11 @@ func condenseResults(h llm.History) llm.History {
 			res := *x
 			res.Parts = slices.Clone(x.Parts)
 			for i, part := range res.Parts {
-				if call, ok := part.(*llm.ToolCallPart); ok && call.Tool == "publish_design" && len(call.Args) > 900 {
+				if call, ok := part.(*llm.ToolCallPart); ok && (call.Tool == "publish_design" || call.Tool == "check_source") && len(call.Args) > 900 {
 					copy := *call
 					var args map[string]json.RawMessage
 					if json.Unmarshal([]byte(call.Args), &args) == nil {
-						args["source"] = json.RawMessage(`"[Source saved in the revision. Use read_source to retrieve it.]"`)
+						args["source"] = json.RawMessage(`"[Source text was omitted from this earlier tool call to fit the context window.]"`)
 						data, _ := json.Marshal(args)
 						copy.Args = string(data)
 						res.Parts[i] = &copy

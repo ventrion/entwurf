@@ -64,8 +64,8 @@ func (a *desktop) renderDesign() {
 				a.canvas.Child(a.text("Building the first preview…"))
 				break
 			}
-			if candidate.Status == studio.Failed {
-				a.canvas.Child(a.text("The latest build failed. Select its revision to see the diagnostic."))
+			if candidate.Diagnostic != "" {
+				a.canvas.Child(a.text(candidate.Status + ". Select its revision to see the diagnostic."))
 				break
 			}
 		}
@@ -78,7 +78,7 @@ func (a *desktop) renderDesign() {
 			OnClick(func() { a.openLive(*r) }),
 		ui.Button().ID("go-source").Text("Edit Go").Enabled(r.Status != studio.Building).
 			OnClick(func() { a.sourceDialog(*r) }),
-		ui.Button().ID("export").Text("Export Go").Enabled(r.Status == studio.Ready).
+		ui.Button().ID("export").Text("Export Go").Enabled(r.HasBuild()).
 			OnClick(func() { a.exportDialog(v.Name, *r) }),
 	),
 		ui.Separator(),
@@ -100,6 +100,8 @@ func (a *desktop) renderDesign() {
 		a.canvas.Child(a.heading(r.Status))
 		if r.Diagnostic != "" {
 			a.canvas.Child(ui.ScrollView().Height(0).Grow(1).Child(a.text(r.Diagnostic).ID("diagnostic")))
+		} else if r.Status == studio.Compiled {
+			a.canvas.Child(a.text("Go build passed. Preview skipped."))
 		}
 		return
 	}
@@ -138,8 +140,8 @@ func (a *desktop) renderDesign() {
 			a.canvas.Child(a.text("Building a new revision…"))
 			break
 		}
-		if candidate.Status == studio.Failed {
-			a.canvas.Child(a.text("A newer build failed. This working revision is still available."))
+		if candidate.Diagnostic != "" {
+			a.canvas.Child(a.text("Newer revision · " + candidate.Status))
 			break
 		}
 	}

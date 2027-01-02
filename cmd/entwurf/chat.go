@@ -110,10 +110,13 @@ func (a *desktop) sendPrompt() {
 	// The message being sent is separate from the archived turns.
 	pinned.Chat = pinned.Chat[:len(pinned.Chat)-1]
 	s := assistant.Session{Project: pinned, View: *v, Profile: profile,
-		Snapshot: a.runner.Snapshot, Components: a.runner.Components}
+		Snapshot: a.runner.Snapshot, Components: a.runner.Components, Runtime: &a.runner}
 	ctx, cancel := context.WithTimeout(a.ctx, 6*time.Minute)
 	job := &work{cancel: cancel, status: "Agent is working…", target: targetDescription(v)}
 	a.work[project] = job
+	s.Progress = func(status string) {
+		a.updateJob(project, job, func() { job.status = status })
+	}
 	a.notice("")
 	a.drafts[project] = ""
 	a.showing[project] = chatPage
@@ -123,7 +126,7 @@ func (a *desktop) sendPrompt() {
 	base := v.Selected
 	s.Publish = func(ctx context.Context, design assistant.Publish) (assistant.BuildResult, error) {
 		result, err := a.publish(ctx, project, target, base, job, design)
-		if err == nil && result.View == v.Name && result.Status == studio.Ready {
+		if err == nil && result.View == v.Name && result.Build == runner.Passed {
 			base = result.Revision
 		}
 		return result, err
@@ -289,23 +292,29 @@ func (a *desktop) publish(ctx context.Context, project, target, base string, job
 		return assistant.BuildResult{}, err
 	}
 	rev := build.rev
-	err = a.runner.Build(ctx, rev.ID, rev.Source, runner.Size{Width: rev.Width, Height: rev.Height}, func(status string) {
-		a.updateJob(project, job, func() { job.status = status })
-	})
-	status, diagnostic := studio.Ready, ""
-	if err != nil {
-		status, diagnostic = studio.Failed, studio.Clip(err.Error(), 7000)
+	report := runner.Report{}
+	if in.BuildOnly {
+		report = a.runner.CheckSource(ctx, rev.Source)
+	} else {
+		report = a.runner.Build(ctx, rev.ID, rev.Source, runner.Size{Width: rev.Width, Height: rev.Height}, func(status string) {
+			a.updateJob(project, job, func() { job.status = status })
+		})
 	}
-	result := assistant.BuildResult{Revision: rev.ID, Status: status, Diagnostic: diagnostic}
+	status := revisionStatus(report)
+	report.Diagnostic = studio.Clip(report.Diagnostic, 7000)
+	result := assistant.BuildResult{Revision: rev.ID, Status: status, Report: report, Width: rev.Width, Height: rev.Height}
 	err = onUI(a.ctx, a.ui, func() error {
 		err := a.store.Update(func(state *studio.Workspace) error {
 			p := state.Project(project)
 			v := p.View(build.view)
 			result.View = v.Name
 			r := v.Revision(rev.ID)
-			r.Status, r.Diagnostic = status, diagnostic
-			if status == studio.Ready {
-				if build.follow && v.Selected == build.stateBefore {
+			r.Status, r.Diagnostic = status, report.Diagnostic
+			r.Build, r.Preview, r.Stage = report.Build, report.Preview, report.Stage
+			if r.HasBuild() {
+				selected := v.Revision(v.Selected)
+				if build.follow && v.Selected == build.stateBefore &&
+					(status == studio.Ready || selected == nil || selected.Status != studio.Ready) {
 					v.Selected = rev.ID
 				}
 				if p.ActiveView == target && v.ID != target && p.View(target).Selected == "" {
@@ -313,8 +322,8 @@ func (a *desktop) publish(ctx context.Context, project, target, base string, job
 				}
 			}
 			line := fmt.Sprintf("r%d · %s", len(v.Revisions), rev.Summary)
-			if status == studio.Failed {
-				line += "\n" + studio.Clip(diagnostic, 550)
+			if report.Diagnostic != "" {
+				line += "\n" + studio.Clip(report.Diagnostic, 550)
 			}
 			p.Chat = append(p.Chat, studio.Message{Role: status, Text: line, View: v.Name, At: time.Now()})
 			return nil
@@ -327,6 +336,23 @@ func (a *desktop) publish(ctx context.Context, project, target, base string, job
 		return err
 	})
 	return result, err
+}
+
+func revisionStatus(report runner.Report) string {
+	switch {
+	case report.Build == runner.Unavailable:
+		return studio.BuildUnavailable
+	case report.Build == runner.Failed:
+		return studio.Failed
+	case report.Preview == runner.Unavailable:
+		return studio.PreviewUnavailable
+	case report.Preview == runner.Failed:
+		return studio.PreviewFailed
+	case report.Preview == runner.Passed:
+		return studio.Ready
+	default:
+		return studio.Compiled
+	}
 }
 
 // onUI serializes mutations with user actions and gives the agent a result only

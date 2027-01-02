@@ -196,6 +196,20 @@ grep -q 'Engineering decisions today' "${exported[0]}"
     GOWORK=off go build -o "$test_dir/exported-design" .
 )
 
+click go-source
+click build-only
+wait_json '.projects[0].views[] | select(.name=="Decision queue") | .revisions[4] | (.status=="Compiled" and .build=="passed" and .preview=="skipped")'
+before_status="$(cksum "$workspace")"
+click runtime-status
+for _ in {1..30}; do
+    ctrl tree >"$test_dir/runtime.tree"
+    grep -q 'Go build · Available' "$test_dir/runtime.tree" && break
+    sleep .2
+done
+grep -q 'Snapshot · Available' "$test_dir/runtime.tree"
+[[ "$before_status" == "$(cksum "$workspace")" ]]
+close runtime-dialog
+
 click manage-projects
 value new-project-name 'File tools'
 click create-project

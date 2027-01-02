@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,26 +47,6 @@ func (s Size) Valid() bool {
 	return s.Width >= 320 && s.Width <= 1600 && s.Height >= 240 && s.Height <= 1050
 }
 
-func (r Runner) Check() error {
-	if runtime.GOOS != "linux" {
-		return errors.New("isolated live previews are available on Linux")
-	}
-	for _, name := range []string{"bwrap", "prlimit", "Xvfb", "xdotool", "import"} {
-		if _, err := exec.LookPath(name); err != nil {
-			return fmt.Errorf("preview requires %s: %w", name, err)
-		}
-	}
-	for _, path := range []string{filepath.Join(r.GoRoot, "bin/go"), filepath.Join(r.Bindings, "go.mod"), r.NativeLib} {
-		if !filepath.IsAbs(path) {
-			return errors.New("set ENTWURF_GOROOT, ENTWURF_BINDINGS and ENTWURF_NATIVE_LIB with make run")
-		}
-		if _, err := os.Stat(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (r Runner) artifact(id, file string) string {
 	return filepath.Join(r.Dir, "revisions", id, file)
 }
@@ -95,7 +74,7 @@ func validateSource(source string) error {
 	if len(source) == 0 || len(source) > MaxSource {
 		return fmt.Errorf("the Go source must contain 1–%d bytes", MaxSource)
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), "main.go", source, parser.ImportsOnly)
+	file, err := parser.ParseFile(token.NewFileSet(), "main.go", source, parser.SkipObjectResolution)
 	if err != nil {
 		return err
 	}
@@ -111,99 +90,60 @@ func validateSource(source string) error {
 	return nil
 }
 
-func (r Runner) Build(ctx context.Context, id, source string, size Size, progress func(string)) error {
-	if !validID(id) {
-		return errors.New("invalid revision ID")
+// Build compiles first and only attempts a preview after the compiler succeeds.
+func (r Runner) Build(ctx context.Context, id, source string, size Size, progress func(string)) Report {
+	if !validID(id) || !size.Valid() {
+		return failure("source", errors.New("invalid revision ID or preview dimensions"))
 	}
-	if err := validateSource(source); err != nil {
-		return err
-	}
-	if !size.Valid() {
-		return errors.New("preview size must be within 320×240 and 1600×1050")
-	}
-	if err := r.Check(); err != nil {
-		return err
-	}
-
-	compile, cancelCompile := context.WithTimeout(ctx, 90*time.Second)
-	defer cancelCompile()
-	staging, err := os.MkdirTemp(r.Dir, "build-")
+	staging, err := r.stage()
 	if err != nil {
-		return err
+		return failure("setup", err)
 	}
 	defer os.RemoveAll(staging)
-	cache := filepath.Join(r.Dir, "build-cache")
-	if err := os.MkdirAll(cache, 0700); err != nil {
-		return err
+	report := r.compile(ctx, staging, source, progress)
+	if report.Build != Passed {
+		return report
 	}
-	module := exportModule + "\nreplace " + binding + " => /bindings\n"
-	if err := os.WriteFile(filepath.Join(staging, "go.mod"), []byte(module), 0600); err != nil {
-		return err
+	if err := r.checkPreview(ctx); err != nil {
+		return report.withPreview(Unavailable, "preview setup", err)
 	}
-	if err := os.WriteFile(filepath.Join(staging, "main.go"), []byte(source), 0600); err != nil {
-		return err
-	}
-
-	progress("Building Go source…")
-	args := r.sandbox(true)
-	linker := "-L/native"
-	if r.SystemLibs != "" {
-		args = append(args, "--ro-bind", r.SystemLibs, "/extra-lib")
-		linker += " -Wl,-rpath-link,/extra-lib"
-	}
-	args = append(args,
-		"--ro-bind", r.GoRoot, "/go", "--ro-bind", r.Bindings, "/bindings",
-		"--ro-bind", r.NativeLib, "/native/libnativane_ffi.so",
-		"--bind", staging, "/work", "--bind", cache, "/cache", "--chdir", "/work",
-		"--setenv", "PATH", "/go/bin:/usr/bin:/bin",
-		"--setenv", "GOROOT", "/go", "--setenv", "GOCACHE", "/cache",
-		"--setenv", "GOENV", "off", "--setenv", "GOTOOLCHAIN", "local",
-		"--setenv", "GOWORK", "off", "--setenv", "GOPROXY", "off",
-		"--setenv", "CGO_ENABLED", "1",
-		"--setenv", "CGO_LDFLAGS", linker,
-		"--", "/usr/bin/prlimit", "--cpu=85", "--fsize=67108864", "--nofile=256",
-		"--", "/go/bin/go", "build", "-buildvcs=false", "-trimpath", "-p=2", "-o", "design", ".")
-	diagnostic := &tail{limit: 9000}
-	cmd := exec.CommandContext(compile, "bwrap", args...)
-	cmd.Env = displayEnvironment()
-	cmd.Stdout, cmd.Stderr = diagnostic, diagnostic
-	if err := cmd.Run(); err != nil {
-		if compile.Err() != nil {
-			return fmt.Errorf("build: %w", compile.Err())
-		}
-		return fmt.Errorf("build: %w\n%s", err, diagnostic.String())
-	}
-	cancelCompile()
 
 	progress("Capturing native preview…")
-	preview, cancelPreview := context.WithTimeout(ctx, 15*time.Second)
-	defer cancelPreview()
+	preview, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	screen, err := r.startDisplay(preview, staging, size, false)
 	if err != nil {
-		return err
+		return report.withPreview(Unavailable, "display", err)
 	}
 	defer screen.stop()
-	process, err := r.startDesign(preview, filepath.Join(staging, "design"), screen)
+	process, err := r.startDesign(preview, filepath.Join(staging, binaryName()), screen)
 	if err != nil {
-		return err
+		return report.withPreview(Failed, "launch", err)
 	}
 	defer process.stop()
-
 	frame, err := screenshot(preview, screen.env, process)
 	if err != nil {
-		return err
+		return report.withPreview(Failed, "capture", err)
 	}
 	out := filepath.Dir(r.artifact(id, "design"))
 	if err := os.MkdirAll(out, 0700); err != nil {
-		return err
+		return report.withPreview(Failed, "save preview", err)
 	}
 	if err := os.WriteFile(r.artifact(id, "preview.png"), frame, 0600); err != nil {
-		return err
+		return report.withPreview(Failed, "save preview", err)
 	}
-	if tree := process.components(preview); tree != "" {
-		_ = os.WriteFile(r.artifact(id, "components.txt"), []byte(tree), 0600)
+	inspection := process.observations(preview)
+	for name, contents := range map[string]string{
+		"components.txt": inspection.Tree, "issues.txt": inspection.Issues, "runtime.log": process.log.String(),
+	} {
+		if contents != "" {
+			_ = os.WriteFile(r.artifact(id, name), []byte(contents), 0600)
+		}
 	}
-	return os.Rename(filepath.Join(staging, "design"), r.artifact(id, "design"))
+	if err := os.Rename(filepath.Join(staging, binaryName()), r.artifact(id, "design")); err != nil {
+		return report.withPreview(Failed, "save preview", err)
+	}
+	return report.withPreview(Passed, "preview", nil)
 }
 
 // Live opens the revision in a nested X server whose only client is the preview.
@@ -212,8 +152,8 @@ func (r Runner) Live(ctx context.Context, id string, size Size, started func()) 
 	if !validID(id) || !size.Valid() {
 		return errors.New("invalid revision ID or preview dimensions")
 	}
-	if _, err := exec.LookPath("Xephyr"); err != nil {
-		return errors.New("install Xephyr to interact with a preview")
+	if err := r.checkLive(ctx); err != nil {
+		return err
 	}
 	dir, err := os.MkdirTemp(r.Dir, "live-")
 	if err != nil {
@@ -363,7 +303,7 @@ func (r Runner) startDisplay(ctx context.Context, dir string, size Size, visible
 	}
 	env := append(displayEnvironment(), "DISPLAY=:"+number, "XAUTHORITY="+auth, "HOME="+dir, "XDG_CONFIG_HOME="+dir)
 	return &display{child: server, env: env, number: number, auth: auth,
-		inspect: filepath.IsAbs(r.Inspector) && !visible}, nil
+		inspect: r.inspectorInstalled() == nil && !visible}, nil
 }
 
 // FamilyWild lets the same credential match from the sandbox hostname.
@@ -386,7 +326,7 @@ func displayEnvironment() []string {
 	return env
 }
 
-func (r Runner) startDesign(ctx context.Context, binary string, screen *display) (*child, error) {
+func (r Runner) startDesign(ctx context.Context, binary string, screen *display, actions ...Action) (*child, error) {
 	socket := "/tmp/.X11-unix/X" + screen.number
 	args := append(r.sandbox(false),
 		"--ro-bind", binary, "/design",
@@ -408,8 +348,7 @@ func (r Runner) startDesign(ctx context.Context, binary string, screen *display)
 		args = append(args, "--ro-bind", r.SystemData, "/extra-share",
 			"--setenv", "XDG_DATA_DIRS", "/extra-share:/usr/share")
 	}
-	run := []string{"/usr/bin/prlimit", "--cpu=45", "--as=3221225472",
-		"--fsize=8388608", "--nofile=96", "--nproc=128", "--", "/design"}
+	run := strings.Fields(designCommand)
 	var tree *tail
 	if screen.inspect {
 		if shell, err := exec.LookPath("sh"); err == nil {
@@ -417,8 +356,11 @@ func (r Runner) startDesign(ctx context.Context, binary string, screen *display)
 				args = append(args, "--ro-bind", shell, "/inspect-sh", "--ro-bind", sleep, "/inspect-sleep",
 					"--ro-bind", r.Inspector, "/inspector", "--dir", "/inspect",
 					"--setenv", "XDG_RUNTIME_DIR", "/inspect", "--setenv", "NATIVANE_INSPECT", "1")
-				run = append([]string{"/inspect-sh", "-c", inspectionScript, "inspection"}, run...)
-				tree = &tail{limit: 40000}
+				run = []string{"/inspect-sh", "-c", inspectionScript, "inspection"}
+				for _, action := range actions {
+					run = append(run, action.Command, action.Target, action.Value)
+				}
+				tree = &tail{limit: 150_000}
 			}
 		}
 	}
@@ -434,47 +376,6 @@ func (r Runner) startDesign(ctx context.Context, binary string, screen *display)
 		process.tree = tree
 	}
 	return process, err
-}
-
-// Nativane authenticates both peers on its Unix socket. Run the inspector
-// alongside the design so that both ends have visible PIDs in the same namespace.
-const inspectionScript = `
-"$@" >&2 &
-app=$!
-attempt=0
-while [ "$attempt" -lt 12 ] && kill -0 "$app" 2>/dev/null; do
-	if /inspector --pid "$app" tree 2>/dev/null; then
-		printf '\n__entwurf_tree_complete__\n'
-		break
-	fi
-	attempt=$((attempt + 1))
-	/inspect-sleep 0.1
-done
-wait "$app"
-`
-
-func (p *child) components(ctx context.Context) string {
-	if p.tree == nil {
-		return ""
-	}
-	timer := time.NewTimer(1500 * time.Millisecond)
-	defer timer.Stop()
-	poll := time.NewTicker(60 * time.Millisecond)
-	defer poll.Stop()
-	for {
-		if tree, _, complete := strings.Cut(p.tree.String(), "\n__entwurf_tree_complete__"); complete {
-			return strings.TrimSpace(tree)
-		}
-		select {
-		case <-ctx.Done():
-			return ""
-		case <-timer.C:
-			return ""
-		case <-p.done:
-			return ""
-		case <-poll.C:
-		}
-	}
 }
 
 func screenshot(ctx context.Context, env []string, design *child) ([]byte, error) {

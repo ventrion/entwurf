@@ -96,6 +96,7 @@ func (a *desktop) mount() {
 		ui.Button().ID("manage-projects").Text("Projects").OnClick(a.projectDialog),
 		ui.Button().ID("brief").Text("Brief & notes").OnClick(a.briefDialog),
 		ui.Row().Width(0).Grow(1),
+		ui.Button().ID("runtime-status").Text("Runtime status").OnClick(a.runtimeDialog),
 		ui.Button().ID("agent-settings").Text("Agent settings").OnClick(a.providerDialog),
 	)
 	viewbar := ui.Row().ID("view-bar").Gap(8).Align(nv.AlignCenter).

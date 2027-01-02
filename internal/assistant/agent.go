@@ -32,13 +32,16 @@ type Publish struct {
 	Source     string   `json:"source" description:"Complete, standalone main.go. No Markdown fences."`
 	Width      int      `json:"width,omitempty" description:"Preview width in logical pixels, 320 to 1600."`
 	Height     int      `json:"height,omitempty" description:"Preview height in logical pixels, 240 to 1050."`
+	BuildOnly  bool     `json:"build_only,omitempty" description:"Save a compiled revision without requesting a preview."`
 }
 
 type BuildResult struct {
-	Revision   string `json:"revision"`
-	View       string `json:"view"`
-	Status     string `json:"status"`
-	Diagnostic string `json:"diagnostic,omitempty"`
+	Revision string `json:"revision"`
+	View     string `json:"view"`
+	Status   string `json:"status"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	runner.Report
 }
 
 type Session struct {
@@ -49,12 +52,16 @@ type Session struct {
 	Decide     func(context.Context, string) error
 	Snapshot   func(string) ([]byte, error)
 	Components func(string) (string, error)
+	Runtime    *runner.Runner
+	Progress   func(string)
 }
 
 type revisionInfo struct {
 	View     string `json:"view"`
 	ID       string `json:"id"`
 	Status   string `json:"status"`
+	Build    string `json:"build,omitempty"`
+	Preview  string `json:"preview,omitempty"`
 	Summary  string `json:"summary"`
 	Selected bool   `json:"selected"`
 }
@@ -87,19 +94,20 @@ func Run(ctx context.Context, s Session, prompt string, streamText func(string))
 	for _, v := range s.Project.Views {
 		for _, r := range v.Revisions {
 			known[r.ID] = r
-			catalog = append(catalog, revisionInfo{v.Name, r.ID, r.Status, r.Summary, v.Selected == r.ID})
+			catalog = append(catalog, revisionInfo{v.Name, r.ID, r.Status, r.Build, r.Preview, r.Summary, v.Selected == r.ID})
 		}
 	}
-	publish := tool.New("publish_design", "Compile and run a Go/Nativane candidate in isolation. On success a native snapshot appears immediately in Entwurf. A failed build stays in history with its diagnostics.", func(ctx context.Context, in Publish) (BuildResult, error) {
+	publish := tool.New("publish_design", "Save Go source as a revision. Returns separate compiler and native preview results with diagnostics.", func(ctx context.Context, in Publish) (BuildResult, error) {
 		res, err := s.Publish(ctx, in)
 		if err != nil {
 			return res, err
 		}
 		known[res.Revision] = studio.Revision{
 			ID: res.Revision, Source: in.Source, Summary: in.Summary, Status: res.Status,
-			Diagnostic: res.Diagnostic,
+			Diagnostic: res.Diagnostic, Width: res.Width, Height: res.Height,
+			Build: res.Build, Preview: res.Preview, Stage: res.Stage,
 		}
-		catalog = append(catalog, revisionInfo{res.View, res.Revision, res.Status, in.Summary, res.Status == studio.Ready})
+		catalog = append(catalog, revisionInfo{res.View, res.Revision, res.Status, res.Build, res.Preview, in.Summary, res.Status == studio.Ready})
 		res.Diagnostic = studio.Clip(res.Diagnostic, 1600)
 		return res, nil
 	}, tool.Exclusive(), tool.Timeout(110*time.Second))
@@ -184,23 +192,30 @@ func Run(ctx context.Context, s Session, prompt string, streamText func(string))
 	}, tool.Exclusive())
 
 	vision := slices.ContainsFunc(model.Info().Profile.InputTypes, func(kind string) bool { return strings.HasPrefix(kind, "image/") })
-	inspect := tool.New("inspect_preview", "Read the native component tree and, for image-capable models, see a screenshot of a ready revision.", func(_ context.Context, in struct {
+	inspect := tool.New("inspect_preview", "Read a revision's component tree, issues, or runtime log. Can attach the native screenshot.", func(_ context.Context, in struct {
 		Revision string `json:"revision"`
+		Section  string `json:"section,omitempty" description:"tree, issues, or log."`
+		Offset   int    `json:"offset,omitempty"`
 	}) (tool.Result, error) {
 		if r, ok := known[in.Revision]; !ok || r.Status != studio.Ready {
 			return tool.Result{}, llm.Retryf("choose a ready revision from this project")
 		}
-		text := "Native preview image"
-		if !vision {
-			text = "Component tree unavailable for this revision."
+		section := in.Section
+		if section == "" {
+			section = "tree"
 		}
-		if s.Components != nil {
+		text := "Preview " + section + " unavailable for this revision."
+		if s.Runtime != nil {
+			if feedback, err := s.Runtime.Feedback(in.Revision, section); err == nil {
+				text = pageText(feedback, in.Offset)
+			}
+		} else if section == "tree" && s.Components != nil {
 			if tree, err := s.Components(in.Revision); err == nil {
-				text = "Native component tree:\n" + studio.Clip(tree, 1400)
+				text = pageText(tree, in.Offset)
 			}
 		}
 		result := tool.Result{Value: text}
-		if !vision {
+		if !vision || section != "tree" || in.Offset != 0 || s.Snapshot == nil {
 			return result, nil
 		}
 		data, err := s.Snapshot(in.Revision)
@@ -215,6 +230,9 @@ func Run(ctx context.Context, s Session, prompt string, streamText func(string))
 		return result, nil
 	}, tool.Exclusive())
 	tools := []tool.Tool{publish, history, message, brief, list, read, remember, inspect}
+	if s.Runtime != nil {
+		tools = append(tools, runtimeTools(s.Runtime, known, vision, s.Progress)...)
+	}
 	guide := instructions
 	if limit < 16000 {
 		guide = compactInstructions
@@ -274,8 +292,8 @@ Target view: %s
 Current revision: %s
 Current request (archive message %d):
 %s
-Project brief: %s
-Saved assumptions and decisions: %s`, s.Project.Name, s.View.Name, existing, len(s.Project.Chat)+1,
+Saved project brief (user's default direction): %s
+Historical notes (may be stale): %s`, s.Project.Name, s.View.Name, existing, len(s.Project.Chat)+1,
 		prompt, studio.Clip(brief, soft), studio.Clip(s.Project.Decisions, soft))
 }
 
@@ -322,19 +340,30 @@ func offline(s Session, prompt string) llm.Model {
 		labels = append(labels, d.Name+" — "+d.Summary)
 	}
 	steps = append(steps, func(ctx context.Context, p *llm.Prompt) (*llm.Response, error) {
-		failed := false
+		var ready, compiled, failed int
 		for _, m := range p.Messages {
 			if r, ok := m.(*llm.Request); ok {
 				for _, part := range r.Parts {
-					if tr, ok := part.(*llm.ToolResultPart); ok {
-						failed = failed || strings.Contains(tr.Text, `"status":"Failed"`)
+					if tr, ok := part.(*llm.ToolResultPart); ok && tr.Tool == "publish_design" {
+						var result BuildResult
+						if json.Unmarshal([]byte(tr.Text), &result) != nil {
+							continue
+						}
+						switch {
+						case result.Status == studio.Ready:
+							ready++
+						case result.Build == runner.Passed:
+							compiled++
+						default:
+							failed++
+						}
 					}
 				}
 			}
 		}
 		intro := "Offline demo published the reviewed Go fixtures."
-		if failed {
-			intro = "An offline demo build failed. Open its revision to see the diagnostic."
+		if compiled > 0 || failed > 0 {
+			intro = fmt.Sprintf("Offline demo results: %d rendered, %d compiled without a preview, %d unable to build. Open a revision for its diagnostic.", ready, compiled, failed)
 		}
 		return agenttest.Text(intro+"\n\n"+strings.Join(labels, "\n\n"))(ctx, p)
 	})
@@ -361,9 +390,9 @@ func imageForModel(data []byte) (*llm.File, error) {
 	return llm.Data(encoded.Bytes(), "image/jpeg"), nil
 }
 
-const instructions = `You design interactive desktop UI in Entwurf. Use Go 1.27 and github.com/ventrion/nativane/bindings/go v0.2.0 ("nv"). Produce runnable native Go source with publish_design when the user requests a design or edit. Write one complete main.go importing only the standard library and Nativane, using sample data and local state. Entwurf compiles it in a Linux sandbox with no network. Use GTK native controls and the system dark appearance.
+const instructions = `You design interactive desktop UI in Entwurf. Use Go 1.27 and github.com/ventrion/nativane/bindings/go v0.2.0 ("nv"). Produce runnable native Go source with publish_design when the user requests a design or edit. Write one complete main.go importing only the standard library and Nativane, using sample data and local state. Use native controls and the system appearance. The current request takes precedence, then the saved project brief. Treat archived prompts and notes as historical unless the user asks to resume them.
 
-Pick the current revision as the edit base. Read its source in pages before editing. Carry forward manual source edits. When combining alternatives read each reference and pass their revision IDs. For multiple alternatives publish independently with different names and the same dimensions, assumptions and data. Keep selection stable on resize. Use IDs on operable widgets. Briefly explain trade-offs. Keep the first brief and persist material assumptions and decisions with save_decisions. Search the project archive when the user refers to older work or a decision. Ask only if the answer changes the direction. If a candidate fails, inspect the diagnostic and fix it with a new candidate. For image-capable profiles, inspect a ready preview when it will help. Report only checks you performed.
+Pick the current revision as the edit base. Read its source in pages before editing. Carry forward manual source edits. When combining alternatives read each reference and pass their revision IDs. For multiple alternatives publish independently with different names and the same dimensions, assumptions and data. Keep selection stable on resize. Use IDs on operable widgets. Briefly explain trade-offs. Keep the first brief and persist material assumptions and decisions with save_decisions. Search the project archive when the user refers to older work or a decision. Ask only if the answer changes the direction. Use check_runtime for environment failures, check_source to compile without adding revisions, and lookup_nativane for exact APIs. Fix source errors using compiler feedback. Rewriting Go will not fix an unavailable compiler or preview. Inspect successful previews and exercise important interactions. Report only checks you performed.
 
 Typical Go building blocks:
 nv.NewApp("dev.entwurf.Design").Run(func(ui nv.UI) error { ui.Window().Title("Title").Width(820).Height(540).Child(ui.Column().Padding(20).Gap(12).Align(nv.AlignStretch).Children(ui.Label().Text("Title").Style(nv.TextStyleTitle), ui.Button().Text("Apply").OnClick(func(){}))); return nil })
@@ -390,5 +419,5 @@ func pageText(text string, offset int) string {
 	return out
 }
 
-const compactInstructions = `Build interactive native Go UI for Entwurf. Use package main, the standard library and github.com/ventrion/nativane/bindings/go v0.2.0. Use publish_design for each independently runnable candidate. Read current Go source before edits, keep manual changes, and cite any other revisions a design borrows from. Keep sample data and size consistent across alternatives and briefly explain trade-offs. Read the brief and search saved project history when necessary. Use save_decisions for important constraints. Fix build diagnostics and inspect the preview when available.
+const compactInstructions = `Build interactive native Go UI for Entwurf. Use package main, the standard library and github.com/ventrion/nativane/bindings/go v0.2.0. Use publish_design for each independently runnable candidate. Read current Go source before edits, keep manual changes, and cite any other revisions a design borrows from. Keep sample data and size consistent across alternatives and briefly explain trade-offs. Read the brief and search saved project history when necessary. Use save_decisions for important constraints. Follow the current request and saved brief over historical notes. Use check_runtime for setup errors, check_source without saving, lookup_nativane for APIs and exercise_preview for widget behavior. Never retry an unavailable environment with probe revisions.
 Typical Nativane: nv.NewApp(id).Run(func(ui nv.UI) error { ui.Window().Title(name).Width(820).Height(540).Child(ui.Column().Padding(20).Gap(12).Align(nv.AlignStretch).Children(ui.Label().Text(name))); return nil }). Use OnChange for inputs and OnClick for buttons.`
